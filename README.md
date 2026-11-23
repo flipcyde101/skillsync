@@ -10,7 +10,7 @@ Zero-dependency Node 24 ESM CLI to audit, diff, and sync local AI agent skill di
   - Oversized `SKILL.md` files (`>500` lines warning)
   - Forbidden U+2014 em dash characters
 - **`skillsync diff`**: Compares two skill directories by deterministic SHA-256 folder content hash (`missing`, `outdated`, `identical`, `diverged`).
-- **`skillsync sync`**: Safe dry-run by default. Copies `missing` and `outdated` skills from `--from` to `--to` only when `--apply` is provided.
+- **`skillsync sync`**: Safe dry-run by default. Copies `missing` and `outdated` skills from `--from` to `--to` only when `--apply` is provided. Each skill is copied to a hidden sibling stage folder, hash verified against the source, then swapped into place. If any step fails, the original destination is restored and the command exits 1; a rollback that cannot complete reports the retained `.skillsync-backup-*` path.
 
 ## Requirements
 

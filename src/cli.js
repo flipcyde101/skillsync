@@ -20,7 +20,9 @@ Commands:
   diff    Compare skill folders by SHA-256 content hash
           (missing, outdated, identical, diverged).
   sync    Dry-run by default. Copy new/updated skills from --from to --to
-          only when --apply is passed.
+          only when --apply is passed. Each replacement is staged and hash
+          verified beside the target, then swapped in; a failure restores the
+          original and exits 1.
 
 Options:
   --dirs <list>   Comma-separated skill root directories for audit
@@ -80,13 +82,17 @@ function formatSyncReport(report) {
 
   for (const item of report.actions) {
     if (item.action === 'noop') continue;
+    if (item.action === 'failed') {
+      lines.push(`  - FAILED ${item.attempted}: ${item.key} (${item.status}): ${item.error}`);
+      continue;
+    }
     const prefix = report.dryRun ? `would ${item.action}` : item.action;
     lines.push(`  - ${prefix}: ${item.key} (${item.status})`);
   }
 
   const s = report.summary;
   lines.push(
-    `Summary: ${s.created} create, ${s.updated} update, ${s.overwritten} overwrite, ${s.unchanged} unchanged, ${s.skippedDiverged} skipped-diverged.`,
+    `Summary: ${s.created} create, ${s.updated} update, ${s.overwritten} overwrite, ${s.unchanged} unchanged, ${s.skippedDiverged} skipped-diverged, ${s.failed} failed.`,
   );
   return lines.join('\n');
 }
@@ -176,7 +182,7 @@ export async function runCli(argv, io = {}) {
       } else {
         stdout(formatSyncReport(report));
       }
-      return 0;
+      return report.summary.failed > 0 ? 1 : 0;
     }
 
     stderr(`Error: Unknown command "${command}". Run "skillsync --help" for usage.`);

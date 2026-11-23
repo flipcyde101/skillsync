@@ -574,7 +574,104 @@ function readManifest(toDir) {
 
 function writeManifest(toDir, manifest) {
   const manifestPath = path.join(toDir, MANIFEST_FILE);
-  fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  const tmpPath = `${manifestPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(manifest, null, 2)}
+`, 'utf8');
+    fs.renameSync(tmpPath, manifestPath);
+  } catch (err) {
+    fs.rmSync(tmpPath, { force: true });
+    throw err;
+  }
+}
+
+function describeError(err) {
+  return err && err.message ? err.message : String(err);
+}
+
+function isInside(parentDir, childDir) {
+  const rel = path.relative(parentDir, childDir);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/**
+ * Install a verified copy of srcDir at destDir without ever leaving destDir
+ * missing or half written.
+ *
+ * 1. Copy into a hidden sibling stage directory and check its content hash
+ *    against expectedHash (the hash the diff computed for the source).
+ * 2. If destDir exists, move it aside to a hidden sibling backup, confirm the
+ *    backup still matches expectedDestHash (nobody edited it since the diff),
+ *    then rename the stage into place.
+ * 3. Any failure restores the backup and removes the stage. If the restore
+ *    itself fails, the backup is kept and its path is reported.
+ */
+export function replaceSkillDirectory(srcDir, destDir, expectedHash, expectedDestHash = null) {
+  const parentDir = path.dirname(destDir);
+  fs.mkdirSync(parentDir, { recursive: true });
+
+  const token = `${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  const stageDir = path.join(parentDir, `.skillsync-stage-${token}`);
+  const backupDir = path.join(parentDir, `.skillsync-backup-${token}`);
+  const discardStage = () => fs.rmSync(stageDir, { recursive: true, force: true });
+
+  try {
+    fs.cpSync(srcDir, stageDir, { recursive: true });
+    const staged = computeSkillSnapshot(stageDir);
+    if (staged.hash !== expectedHash) {
+      throw new Error(
+        `Verification failed: staged copy of ${srcDir} does not match the source (source changed or copy corrupted)`,
+      );
+    }
+  } catch (err) {
+    discardStage();
+    throw err;
+  }
+
+  if (!fs.existsSync(destDir)) {
+    try {
+      fs.renameSync(stageDir, destDir);
+    } catch (err) {
+      discardStage();
+      throw err;
+    }
+    return;
+  }
+
+  try {
+    fs.renameSync(destDir, backupDir);
+  } catch (err) {
+    discardStage();
+    throw err;
+  }
+
+  const restore = (cause) => {
+    discardStage();
+    try {
+      fs.renameSync(backupDir, destDir);
+    } catch (restoreErr) {
+      throw new Error(
+        `${describeError(cause)}; restore failed (${describeError(restoreErr)}); backup retained at ${backupDir}`,
+      );
+    }
+    throw cause;
+  };
+
+  if (expectedDestHash && computeSkillSnapshot(backupDir).hash !== expectedDestHash) {
+    restore(new Error(`Destination ${destDir} changed since the diff was computed; left untouched`));
+  }
+
+  try {
+    fs.renameSync(stageDir, destDir);
+  } catch (err) {
+    restore(err);
+  }
+
+  try {
+    fs.rmSync(backupDir, { recursive: true, force: true });
+  } catch {
+    // The new copy is live and verified; a leftover hidden backup is harmless.
+  }
 }
 
 export function diffDirectories(fromDirInput, toDirInput, options = {}) {
@@ -706,6 +803,7 @@ export function syncDirectories(fromDirInput, toDirInput, options = {}) {
   let overwritten = 0;
   let skippedDiverged = 0;
   let unchanged = 0;
+  let failed = 0;
 
   const manifest = fs.existsSync(diff.to) ? readManifest(diff.to) : { skills: {} };
 
@@ -713,70 +811,35 @@ export function syncDirectories(fromDirInput, toDirInput, options = {}) {
     fs.mkdirSync(diff.to, { recursive: true });
   }
 
-  for (const item of diff.skills) {
-    if (item.status === 'identical') {
-      unchanged += 1;
-      if (apply) {
-        manifest.skills[item.key] = {
-          hash: item.fromHash,
-          syncedAt: new Date().toISOString(),
-        };
-      }
-      actions.push({
-        key: item.key,
-        status: item.status,
-        action: 'noop',
-        applied: false,
-      });
-      continue;
+  function install(item, action, counter) {
+    const base = { key: item.key, status: item.status, action };
+    if (!apply) {
+      counter();
+      actions.push({ ...base, applied: false });
+      return;
     }
-
-    if (item.status === 'missing') {
-      created += 1;
-      if (apply) {
-        fs.mkdirSync(path.dirname(item.toDir), { recursive: true });
-        fs.cpSync(item.fromDir, item.toDir, { recursive: true });
-        manifest.skills[item.key] = {
-          hash: item.fromHash,
-          syncedAt: new Date().toISOString(),
-        };
+    try {
+      if (!isInside(diff.to, item.toDir)) {
+        throw new Error(`Refusing to replace ${item.toDir}: not inside the target root ${diff.to}`);
       }
-      actions.push({
-        key: item.key,
-        status: item.status,
-        action: 'create',
-        applied: apply,
-      });
-      continue;
+      replaceSkillDirectory(item.fromDir, item.toDir, item.fromHash, item.toHash);
+      manifest.skills[item.key] = {
+        hash: item.fromHash,
+        syncedAt: new Date().toISOString(),
+      };
+      counter();
+      actions.push({ ...base, applied: true });
+    } catch (err) {
+      failed += 1;
+      actions.push({ ...base, action: 'failed', attempted: action, applied: false, error: describeError(err) });
     }
+  }
 
-    if (item.status === 'outdated') {
-      updated += 1;
-      if (apply) {
-        fs.rmSync(item.toDir, { recursive: true, force: true });
-        fs.mkdirSync(path.dirname(item.toDir), { recursive: true });
-        fs.cpSync(item.fromDir, item.toDir, { recursive: true });
-        manifest.skills[item.key] = {
-          hash: item.fromHash,
-          syncedAt: new Date().toISOString(),
-        };
-      }
-      actions.push({
-        key: item.key,
-        status: item.status,
-        action: 'update',
-        applied: apply,
-      });
-      continue;
-    }
-
-    if (item.status === 'diverged') {
-      if (force && item.fromDir) {
-        overwritten += 1;
+  try {
+    for (const item of diff.skills) {
+      if (item.status === 'identical') {
+        unchanged += 1;
         if (apply) {
-          fs.rmSync(item.toDir, { recursive: true, force: true });
-          fs.mkdirSync(path.dirname(item.toDir), { recursive: true });
-          fs.cpSync(item.fromDir, item.toDir, { recursive: true });
           manifest.skills[item.key] = {
             hash: item.fromHash,
             syncedAt: new Date().toISOString(),
@@ -785,23 +848,47 @@ export function syncDirectories(fromDirInput, toDirInput, options = {}) {
         actions.push({
           key: item.key,
           status: item.status,
-          action: 'overwrite',
-          applied: apply,
-        });
-      } else {
-        skippedDiverged += 1;
-        actions.push({
-          key: item.key,
-          status: item.status,
-          action: 'skip-diverged',
+          action: 'noop',
           applied: false,
         });
+        continue;
+      }
+
+      if (item.status === 'missing') {
+        install(item, 'create', () => {
+          created += 1;
+        });
+        continue;
+      }
+
+      if (item.status === 'outdated') {
+        install(item, 'update', () => {
+          updated += 1;
+        });
+        continue;
+      }
+
+      if (item.status === 'diverged') {
+        if (force && item.fromDir) {
+          install(item, 'overwrite', () => {
+            overwritten += 1;
+          });
+        } else {
+          skippedDiverged += 1;
+          actions.push({
+            key: item.key,
+            status: item.status,
+            action: 'skip-diverged',
+            applied: false,
+          });
+        }
       }
     }
-  }
-
-  if (apply) {
-    writeManifest(diff.to, manifest);
+  } finally {
+    // Persist what was applied even if an unexpected error escapes the loop.
+    if (apply) {
+      writeManifest(diff.to, manifest);
+    }
   }
 
   return {
@@ -815,6 +902,7 @@ export function syncDirectories(fromDirInput, toDirInput, options = {}) {
       overwritten,
       unchanged,
       skippedDiverged,
+      failed,
       total: diff.skills.length,
     },
     actions,
