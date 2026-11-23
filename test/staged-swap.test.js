@@ -25,6 +25,14 @@ function writeSkill(rootDir, skillName, content, extraFiles = {}) {
   return skillDir;
 }
 
+function setTreeMtime(dir, date) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) setTreeMtime(full, date);
+    else fs.utimesSync(full, date, date);
+  }
+}
+
 function listNames(dir) {
   return fs.readdirSync(dir).filter((n) => n !== '.skillsync.json').sort();
 }
@@ -48,9 +56,9 @@ function setupUpdateScenario(t) {
     '---\nname: swap-skill\ndescription: V1\n---\nVersion 1\n',
     { 'scripts/old.js': 'export const v = 1;\n' },
   );
-  const older = new Date(Date.now() - 20_000);
-  fs.utimesSync(path.join(dstSkill, 'SKILL.md'), older, older);
-  fs.utimesSync(path.join(srcSkill, 'SKILL.md'), new Date(), new Date());
+  // Every file gets an explicit mtime so source-vs-target ordering never depends on creation timing.
+  setTreeMtime(dstSkill, new Date(Date.now() - 60_000));
+  setTreeMtime(srcSkill, new Date());
   return { src, dst, srcSkill, dstSkill };
 }
 
@@ -182,8 +190,7 @@ test('a later failure keeps earlier results in the manifest and leaves no stagin
 
 test('--force replaces a diverged skill through the same staged swap and recovers on failure', (t) => {
   const { src, dst, dstSkill } = setupUpdateScenario(t);
-  const future = new Date(Date.now() + 30_000);
-  fs.utimesSync(path.join(dstSkill, 'SKILL.md'), future, future);
+  setTreeMtime(dstSkill, new Date(Date.now() + 60_000));
   assert.equal(diffDirectories(src, dst).skills[0].status, 'diverged');
 
   const realCp = fs.cpSync;
@@ -272,8 +279,8 @@ test('sync refuses to replace the target root itself', (t) => {
   });
   const src = writeSkill(srcParent, 'one-skill', '---\nname: one-skill\ndescription: V2\n---\nV2\n');
   const dst = writeSkill(dstParent, 'one-skill', '---\nname: one-skill\ndescription: V1\n---\nV1\n');
-  const older = new Date(Date.now() - 20_000);
-  fs.utimesSync(path.join(dst, 'SKILL.md'), older, older);
+  setTreeMtime(dst, new Date(Date.now() - 60_000));
+  setTreeMtime(src, new Date());
 
   const report = syncDirectories(src, dst, { apply: true });
   assert.equal(report.summary.failed, 1);
