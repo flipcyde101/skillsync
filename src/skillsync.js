@@ -507,45 +507,65 @@ export function auditDirectories(dirs, options = {}) {
   };
 }
 
+function compareCodePoints(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Hash everything a sync can copy: regular files at any depth (including hidden
+ * folders), empty folders, and links. Links and special files are never copied,
+ * but they are hashed and listed in `unsafe` so a change to one is detected and
+ * a sync refuses to run over them. Only IGNORED_NAMES are skipped, and the copy
+ * step uses the same rule, so what is hashed is what is installed.
+ */
 export function computeSkillSnapshot(skillDir) {
+  const entries = [];
   const files = [];
+  const unsafe = [];
   let maxMtimeMs = 0;
 
   function walk(currentDir) {
-    const entries = fs.readdirSync(currentDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (IGNORED_NAMES.has(entry.name)) continue;
-      const fullPath = path.join(currentDir, entry.name);
-      if (entry.isDirectory()) {
-        if (!entry.name.startsWith('.')) {
-          walk(fullPath);
-        }
-        continue;
-      }
-      if (!entry.isFile()) continue;
-
-      const stat = fs.statSync(fullPath);
-      if (stat.mtimeMs > maxMtimeMs) {
-        maxMtimeMs = stat.mtimeMs;
-      }
+    const names = fs.readdirSync(currentDir);
+    let visible = 0;
+    for (const name of names) {
+      if (IGNORED_NAMES.has(name)) continue;
+      visible += 1;
+      const fullPath = path.join(currentDir, name);
       const relPath = path.relative(skillDir, fullPath).split(path.sep).join('/');
-      const buf = fs.readFileSync(fullPath);
-      const fileHash = crypto.createHash('sha256').update(buf).digest('hex');
-      files.push({
-        relPath,
-        hash: fileHash,
-        size: buf.length,
-        mtimeMs: stat.mtimeMs,
-      });
+      const stat = fs.lstatSync(fullPath);
+
+      if (stat.isSymbolicLink()) {
+        unsafe.push(relPath);
+        const target = fs.readlinkSync(fullPath);
+        entries.push({ relPath, line: `L\0${relPath}\0${target}\n` });
+      } else if (stat.isDirectory()) {
+        walk(fullPath);
+      } else if (stat.isFile()) {
+        if (stat.mtimeMs > maxMtimeMs) {
+          maxMtimeMs = stat.mtimeMs;
+        }
+        const buf = fs.readFileSync(fullPath);
+        const fileHash = crypto.createHash('sha256').update(buf).digest('hex');
+        files.push({ relPath, hash: fileHash, size: buf.length, mtimeMs: stat.mtimeMs });
+        entries.push({ relPath, line: `${relPath}\0${buf.length}\0${fileHash}\n` });
+      } else {
+        unsafe.push(relPath);
+        entries.push({ relPath, line: `S\0${relPath}\n` });
+      }
+    }
+    if (visible === 0 && currentDir !== skillDir) {
+      const relPath = path.relative(skillDir, currentDir).split(path.sep).join('/');
+      entries.push({ relPath, line: `D\0${relPath}\n` });
     }
   }
 
   walk(skillDir);
-  files.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  entries.sort((x, y) => compareCodePoints(x.relPath, y.relPath));
+  files.sort((x, y) => compareCodePoints(x.relPath, y.relPath));
 
   const dirHasher = crypto.createHash('sha256');
-  for (const file of files) {
-    dirHasher.update(`${file.relPath}\0${file.size}\0${file.hash}\n`);
+  for (const entry of entries) {
+    dirHasher.update(entry.line);
   }
 
   return {
@@ -553,6 +573,7 @@ export function computeSkillSnapshot(skillDir) {
     maxMtimeMs,
     fileCount: files.length,
     files,
+    unsafe
   };
 }
 
@@ -572,12 +593,84 @@ function readManifest(toDir) {
   return { skills: {} };
 }
 
+function describeError(err) {
+  return err && err.message ? err.message : String(err);
+}
+
+function hasEntry(target) {
+  try {
+    fs.lstatSync(target);
+    return true;
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+/**
+ * Refuse a destination that could write outside the target root. Every existing
+ * path component between the root and the destination must be a real directory
+ * (no symlink or junction), and the deepest existing one must resolve inside the
+ * real target root. Checked lexically AND through the filesystem.
+ */
+export function assertSafeTarget(rootDir, destDir) {
+  const rel = path.relative(rootDir, destDir);
+  if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`Refusing to replace ${destDir}: not inside the target root ${rootDir}`);
+  }
+  const realRoot = fs.realpathSync(rootDir);
+  let current = rootDir;
+  for (const segment of rel.split(path.sep)) {
+    current = path.join(current, segment);
+    let stat;
+    try {
+      stat = fs.lstatSync(current);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return;
+      throw err;
+    }
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Refusing to write through a link or junction at ${current}`);
+    }
+    if (!stat.isDirectory()) {
+      throw new Error(`Refusing to replace ${destDir}: ${current} is not a folder`);
+    }
+    const real = fs.realpathSync(current);
+    const expected = path.join(realRoot, path.relative(rootDir, current));
+    if (real.toLowerCase() !== expected.toLowerCase()) {
+      throw new Error(`Refusing to write: ${current} resolves outside the target root`);
+    }
+  }
+}
+
+/**
+ * Copy exactly what computeSkillSnapshot hashes: folders and regular files,
+ * hidden ones included. A link or special file anywhere in the source is an
+ * error rather than something to copy or follow.
+ */
+function copySkillTree(srcDir, destDir, baseDir = srcDir) {
+  fs.mkdirSync(destDir);
+  for (const name of fs.readdirSync(srcDir)) {
+    if (IGNORED_NAMES.has(name)) continue;
+    const from = path.join(srcDir, name);
+    const to = path.join(destDir, name);
+    const stat = fs.lstatSync(from);
+    if (stat.isDirectory()) {
+      copySkillTree(from, to, baseDir);
+    } else if (stat.isFile()) {
+      fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
+    } else {
+      const rel = path.relative(baseDir, from).split(path.sep).join('/');
+      throw new Error(`Refusing to copy ${rel}: links and special files are not allowed in skill folders`);
+    }
+  }
+}
+
 function writeManifest(toDir, manifest) {
   const manifestPath = path.join(toDir, MANIFEST_FILE);
   const tmpPath = `${manifestPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
-    fs.writeFileSync(tmpPath, `${JSON.stringify(manifest, null, 2)}
-`, 'utf8');
+    fs.writeFileSync(tmpPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
     fs.renameSync(tmpPath, manifestPath);
   } catch (err) {
     fs.rmSync(tmpPath, { force: true });
@@ -585,42 +678,48 @@ function writeManifest(toDir, manifest) {
   }
 }
 
-function describeError(err) {
-  return err && err.message ? err.message : String(err);
-}
-
-function isInside(parentDir, childDir) {
-  const rel = path.relative(parentDir, childDir);
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
-}
-
 /**
  * Install a verified copy of srcDir at destDir without ever leaving destDir
- * missing or half written.
+ * missing or half written, and without discarding the original yet.
  *
- * 1. Copy into a hidden sibling stage directory and check its content hash
- *    against expectedHash (the hash the diff computed for the source).
- * 2. If destDir exists, move it aside to a hidden sibling backup, confirm the
- *    backup still matches expectedDestHash (nobody edited it since the diff),
- *    then rename the stage into place.
- * 3. Any failure restores the backup and removes the stage. If the restore
- *    itself fails, the backup is kept and its path is reported.
+ * 1. Check the destination path is safe, then copy into a hidden sibling stage
+ *    folder and verify its hash against expectedHash (the source hash from the
+ *    diff, so a source that changed since is rejected too).
+ * 2. If destDir exists, move it aside to a hidden sibling backup, re-hash the
+ *    backup against expectedDestHash (nobody edited it since the diff), then
+ *    rename the stage into place. Any failure, including a read error during
+ *    verification, restores the backup and removes the stage.
+ * 3. The returned handle keeps the backup until finalize(). undo() puts the
+ *    original back (or removes a newly created folder). Callers finalize only
+ *    after everything that describes the change, such as the manifest, is
+ *    published.
+ *
+ * If a restore itself fails, the backup is kept and its path is in the error.
  */
-export function replaceSkillDirectory(srcDir, destDir, expectedHash, expectedDestHash = null) {
+export function replaceSkillDirectory(
+  srcDir,
+  destDir,
+  expectedHash,
+  expectedDestHash = null,
+  rootDir = null
+) {
+  if (rootDir) assertSafeTarget(rootDir, destDir);
   const parentDir = path.dirname(destDir);
   fs.mkdirSync(parentDir, { recursive: true });
+  if (rootDir) assertSafeTarget(rootDir, destDir);
 
   const token = `${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
   const stageDir = path.join(parentDir, `.skillsync-stage-${token}`);
   const backupDir = path.join(parentDir, `.skillsync-backup-${token}`);
+  const undoDir = path.join(parentDir, `.skillsync-undo-${token}`);
   const discardStage = () => fs.rmSync(stageDir, { recursive: true, force: true });
 
   try {
-    fs.cpSync(srcDir, stageDir, { recursive: true });
+    copySkillTree(srcDir, stageDir);
     const staged = computeSkillSnapshot(stageDir);
     if (staged.hash !== expectedHash) {
       throw new Error(
-        `Verification failed: staged copy of ${srcDir} does not match the source (source changed or copy corrupted)`,
+        `Verification failed: staged copy of ${srcDir} does not match the source (source changed or copy corrupted)`
       );
     }
   } catch (err) {
@@ -628,14 +727,28 @@ export function replaceSkillDirectory(srcDir, destDir, expectedHash, expectedDes
     throw err;
   }
 
-  if (!fs.existsSync(destDir)) {
+  // The path could have been swapped for a link while the copy ran.
+  try {
+    if (rootDir) assertSafeTarget(rootDir, destDir);
+  } catch (err) {
+    discardStage();
+    throw err;
+  }
+
+  if (!hasEntry(destDir)) {
     try {
       fs.renameSync(stageDir, destDir);
     } catch (err) {
       discardStage();
       throw err;
     }
-    return;
+    return {
+      created: true,
+      undo() {
+        fs.rmSync(destDir, { recursive: true, force: true });
+      },
+      finalize() {}
+    };
   }
 
   try {
@@ -651,27 +764,46 @@ export function replaceSkillDirectory(srcDir, destDir, expectedHash, expectedDes
       fs.renameSync(backupDir, destDir);
     } catch (restoreErr) {
       throw new Error(
-        `${describeError(cause)}; restore failed (${describeError(restoreErr)}); backup retained at ${backupDir}`,
+        `${describeError(cause)}; restore failed (${describeError(restoreErr)}); backup retained at ${backupDir}`
       );
     }
     throw cause;
   };
 
-  if (expectedDestHash && computeSkillSnapshot(backupDir).hash !== expectedDestHash) {
-    restore(new Error(`Destination ${destDir} changed since the diff was computed; left untouched`));
-  }
-
   try {
+    if (expectedDestHash && computeSkillSnapshot(backupDir).hash !== expectedDestHash) {
+      throw new Error(`Destination ${destDir} changed since the diff was computed; left untouched`);
+    }
     fs.renameSync(stageDir, destDir);
   } catch (err) {
     restore(err);
   }
 
-  try {
-    fs.rmSync(backupDir, { recursive: true, force: true });
-  } catch {
-    // The new copy is live and verified; a leftover hidden backup is harmless.
-  }
+  return {
+    created: false,
+    backupDir,
+    undo() {
+      try {
+        fs.renameSync(destDir, undoDir);
+      } catch (err) {
+        throw new Error(`could not move the new copy aside (${describeError(err)}); backup retained at ${backupDir}`);
+      }
+      try {
+        fs.renameSync(backupDir, destDir);
+      } catch (err) {
+        try {
+          fs.renameSync(undoDir, destDir);
+        } catch {
+          // Nothing more can be done safely; both copies are kept.
+        }
+        throw new Error(`could not restore the original (${describeError(err)}); backup retained at ${backupDir}`);
+      }
+      fs.rmSync(undoDir, { recursive: true, force: true });
+    },
+    finalize() {
+      fs.rmSync(backupDir, { recursive: true, force: true });
+    }
+  };
 }
 
 export function diffDirectories(fromDirInput, toDirInput, options = {}) {
@@ -798,96 +930,142 @@ export function syncDirectories(fromDirInput, toDirInput, options = {}) {
   const diff = diffDirectories(fromDirInput, toDirInput, options);
 
   const actions = [];
-  let created = 0;
-  let updated = 0;
-  let overwritten = 0;
+  const counts = { created: 0, updated: 0, overwritten: 0 };
   let skippedDiverged = 0;
   let unchanged = 0;
   let failed = 0;
+  const pending = [];
 
   const manifest = fs.existsSync(diff.to) ? readManifest(diff.to) : { skills: {} };
+  const nextSkills = { ...manifest.skills };
 
   if (apply) {
     fs.mkdirSync(diff.to, { recursive: true });
   }
 
-  function install(item, action, counter) {
+  function failedAction(item, action, err) {
+    return {
+      key: item.key,
+      status: item.status,
+      action: 'failed',
+      attempted: action,
+      applied: false,
+      error: describeError(err)
+    };
+  }
+
+  function install(item, action, counterKey) {
     const base = { key: item.key, status: item.status, action };
     if (!apply) {
-      counter();
+      counts[counterKey] += 1;
       actions.push({ ...base, applied: false });
       return;
     }
     try {
-      if (!isInside(diff.to, item.toDir)) {
-        throw new Error(`Refusing to replace ${item.toDir}: not inside the target root ${diff.to}`);
-      }
-      replaceSkillDirectory(item.fromDir, item.toDir, item.fromHash, item.toHash);
-      manifest.skills[item.key] = {
-        hash: item.fromHash,
-        syncedAt: new Date().toISOString(),
-      };
-      counter();
+      const handle = replaceSkillDirectory(item.fromDir, item.toDir, item.fromHash, item.toHash, diff.to);
+      counts[counterKey] += 1;
       actions.push({ ...base, applied: true });
+      pending.push({ item, handle, counterKey, actionIndex: actions.length - 1, action });
+      nextSkills[item.key] = { hash: item.fromHash, syncedAt: new Date().toISOString() };
     } catch (err) {
       failed += 1;
-      actions.push({ ...base, action: 'failed', attempted: action, applied: false, error: describeError(err) });
+      actions.push(failedAction(item, action, err));
     }
   }
+
+  // Undo every applied replacement, newest first. Returns the failures, if any.
+  function rollbackPending(reason) {
+    const problems = [];
+    for (const entry of [...pending].reverse()) {
+      try {
+        entry.handle.undo();
+        counts[entry.counterKey] -= 1;
+        failed += 1;
+        actions[entry.actionIndex] = failedAction(
+          entry.item,
+          entry.action,
+          new Error(`rolled back: ${reason}`)
+        );
+      } catch (err) {
+        problems.push(`${entry.item.key}: ${describeError(err)}`);
+        counts[entry.counterKey] -= 1;
+        failed += 1;
+        actions[entry.actionIndex] = failedAction(
+          entry.item,
+          entry.action,
+          new Error(`${reason}; rollback incomplete: ${describeError(err)}`)
+        );
+      }
+    }
+    pending.length = 0;
+    return problems;
+  }
+
+  let manifestError = null;
+  const leftoverBackups = [];
 
   try {
     for (const item of diff.skills) {
       if (item.status === 'identical') {
         unchanged += 1;
         if (apply) {
-          manifest.skills[item.key] = {
-            hash: item.fromHash,
-            syncedAt: new Date().toISOString(),
-          };
+          nextSkills[item.key] = { hash: item.fromHash, syncedAt: new Date().toISOString() };
         }
         actions.push({
           key: item.key,
           status: item.status,
           action: 'noop',
-          applied: false,
+          applied: false
         });
         continue;
       }
 
       if (item.status === 'missing') {
-        install(item, 'create', () => {
-          created += 1;
-        });
+        install(item, 'create', 'created');
         continue;
       }
 
       if (item.status === 'outdated') {
-        install(item, 'update', () => {
-          updated += 1;
-        });
+        install(item, 'update', 'updated');
         continue;
       }
 
       if (item.status === 'diverged') {
         if (force && item.fromDir) {
-          install(item, 'overwrite', () => {
-            overwritten += 1;
-          });
+          install(item, 'overwrite', 'overwritten');
         } else {
           skippedDiverged += 1;
           actions.push({
             key: item.key,
             status: item.status,
             action: 'skip-diverged',
-            applied: false,
+            applied: false
           });
         }
       }
     }
-  } finally {
-    // Persist what was applied even if an unexpected error escapes the loop.
-    if (apply) {
-      writeManifest(diff.to, manifest);
+  } catch (err) {
+    rollbackPending(describeError(err));
+    throw err;
+  }
+
+  if (apply) {
+    try {
+      writeManifest(diff.to, { ...manifest, skills: nextSkills });
+    } catch (err) {
+      manifestError = `manifest could not be published: ${describeError(err)}`;
+      const problems = rollbackPending(manifestError);
+      if (problems.length > 0) {
+        manifestError += `; rollback problems: ${problems.join('; ')}`;
+      }
+    }
+    // The change is described on disk now, so the originals can go.
+    for (const entry of pending) {
+      try {
+        entry.handle.finalize();
+      } catch {
+        if (entry.handle.backupDir) leftoverBackups.push(entry.handle.backupDir);
+      }
     }
   }
 
@@ -896,15 +1074,17 @@ export function syncDirectories(fromDirInput, toDirInput, options = {}) {
     applied: apply,
     from: diff.from,
     to: diff.to,
+    manifestError,
+    leftoverBackups,
     summary: {
-      created,
-      updated,
-      overwritten,
+      created: counts.created,
+      updated: counts.updated,
+      overwritten: counts.overwritten,
       unchanged,
       skippedDiverged,
       failed,
-      total: diff.skills.length,
+      total: diff.skills.length
     },
-    actions,
+    actions
   };
 }

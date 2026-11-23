@@ -90,6 +90,12 @@ function formatSyncReport(report) {
     lines.push(`  - ${prefix}: ${item.key} (${item.status})`);
   }
 
+  if (report.manifestError) {
+    lines.push(`  ! ${report.manifestError}`);
+  }
+  for (const backup of report.leftoverBackups ?? []) {
+    lines.push(`  ! leftover backup (safe to delete): ${backup}`);
+  }
   const s = report.summary;
   lines.push(
     `Summary: ${s.created} create, ${s.updated} update, ${s.overwritten} overwrite, ${s.unchanged} unchanged, ${s.skippedDiverged} skipped-diverged, ${s.failed} failed.`,
@@ -182,7 +188,7 @@ export async function runCli(argv, io = {}) {
       } else {
         stdout(formatSyncReport(report));
       }
-      return report.summary.failed > 0 ? 1 : 0;
+      return report.summary.failed > 0 || report.manifestError ? 1 : 0;
     }
 
     stderr(`Error: Unknown command "${command}". Run "skillsync --help" for usage.`);
