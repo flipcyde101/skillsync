@@ -235,3 +235,52 @@ test('sync dry-run never creates staging or manifest files', (t) => {
   assert.equal(report.summary.updated, 1);
   assert.deepEqual(fs.readdirSync(dst).sort(), before);
 });
+
+test('text output names the failed skill, the attempted action and the reason', async (t) => {
+  const { src, dst } = setupUpdateScenario(t);
+  t.mock.method(fs, 'cpSync', () => {
+    throw new Error('simulated copy failure');
+  });
+  const logs = [];
+  const errs = [];
+  const exit = await runCli(['sync', '--from', src, '--to', dst, '--apply'], {
+    stdout: (m) => logs.push(m),
+    stderr: (m) => errs.push(m),
+  });
+  assert.equal(exit, 1);
+  const out = logs.join('\n');
+  assert.match(out, /FAILED update: swap-skill \(outdated\): simulated copy failure/);
+  assert.match(out, /1 failed\./);
+});
+
+test('a failure before the stage exists surfaces the original error, and non-Error throws are reported', (t) => {
+  const { src, dst } = setupUpdateScenario(t);
+  t.mock.method(fs, 'cpSync', () => {
+    throw 'plain string failure'; // eslint-disable-line no-throw-literal
+  });
+  const report = syncDirectories(src, dst, { apply: true });
+  assert.equal(report.actions[0].error, 'plain string failure');
+  assert.deepEqual(listNames(dst), ['swap-skill']);
+});
+
+test('sync refuses to replace the target root itself', (t) => {
+  const srcParent = makeTempDir('skillsync-root-src-');
+  const dstParent = makeTempDir('skillsync-root-dst-');
+  t.after(() => {
+    fs.rmSync(srcParent, { recursive: true, force: true });
+    fs.rmSync(dstParent, { recursive: true, force: true });
+  });
+  const src = writeSkill(srcParent, 'one-skill', '---\nname: one-skill\ndescription: V2\n---\nV2\n');
+  const dst = writeSkill(dstParent, 'one-skill', '---\nname: one-skill\ndescription: V1\n---\nV1\n');
+  const older = new Date(Date.now() - 20_000);
+  fs.utimesSync(path.join(dst, 'SKILL.md'), older, older);
+
+  const report = syncDirectories(src, dst, { apply: true });
+  assert.equal(report.summary.failed, 1);
+  assert.match(report.actions[0].error, /not inside the target root/);
+  assert.match(fs.readFileSync(path.join(dst, 'SKILL.md'), 'utf8'), /V1/);
+  assert.deepEqual(
+    fs.readdirSync(dstParent).sort(),
+    ['one-skill'],
+  );
+});
