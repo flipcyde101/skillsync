@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -551,4 +552,19 @@ test('a hidden config edited locally after a sync is detected through the manife
   const report = syncDirectories(src, dst, { apply: true });
   assert.equal(report.summary.skippedDiverged, 1);
   assert.equal(fs.readFileSync(dstConfig, 'utf8'), 'LOCAL-EDIT');
+});
+
+test('the hash of an ordinary skill keeps the earlier format, so existing manifests stay valid', (t) => {
+  const root = makeTempDir('skillsync-format-');
+  cleanup(t, root);
+  const skill = writeSkill(root, 'plain', 'body\n', {
+    'scripts/run.js': 'run();\n',
+    'references/deep/guide.md': 'guide\n'
+  });
+  const lines = ['SKILL.md', 'references/deep/guide.md', 'scripts/run.js'].map((rel) => {
+    const buf = fs.readFileSync(path.join(skill, ...rel.split('/')));
+    return `${rel}\0${buf.length}\0${crypto.createHash('sha256').update(buf).digest('hex')}\n`;
+  });
+  const expected = crypto.createHash('sha256').update(lines.join('')).digest('hex');
+  assert.equal(computeSkillSnapshot(skill).hash, expected);
 });
