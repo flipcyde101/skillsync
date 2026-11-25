@@ -7,7 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { runCli } from '../src/cli.js';
-import { auditDirectories, diffDirectories, syncDirectories } from '../src/skillsync.js';
+import { auditDirectories, diffDirectories, getDefaultSkillDirs, syncDirectories } from '../src/skillsync.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -466,4 +466,12 @@ test('audit does not flag placeholder prose as a broken link but still flags rea
   const report = auditDirectories([root]);
   const targets = report.skills[0].issues.filter((i) => i.code === 'BROKEN_RELATIVE_LINK').map((i) => i.target).sort();
   assert.deepEqual(targets, ['missing.md', 'missing2.md']);
+});
+
+test('default roots include active common agent skills', (t) => {
+  const home = makeTempDir();
+  const dir = path.join(home, '.agents', 'skills');
+  fs.mkdirSync(dir, { recursive: true });
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  assert.ok(getDefaultSkillDirs(home).includes(dir));
 });

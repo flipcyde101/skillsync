@@ -38,6 +38,7 @@ export function getDefaultSkillDirs(homeDir = os.homedir()) {
   const candidates = [
     'D:\\Codex\\Tools\\OwnerRepoSuite\\skills',
     path.join(homeDir, '.codex', 'skills'),
+    path.join(homeDir, '.agents', 'skills'),
     path.join(homeDir, '.gemini', 'config', 'skills'),
     path.join(homeDir, '.claude', 'skills'),
   ];

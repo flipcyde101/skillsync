@@ -4,7 +4,7 @@ Zero-dependency Node 24 ESM CLI to audit, diff, and sync local AI agent skill di
 
 ## Features
 
-- **`skillsync audit`**: Scans skill directories (defaults to existing paths among `D:\Codex\Tools\OwnerRepoSuite\skills`, `~/.codex/skills`, `~/.gemini/config/skills`, `~/.claude/skills`) and checks:
+- **`skillsync audit`**: Scans skill directories (defaults to existing paths among `D:\Codex\Tools\OwnerRepoSuite\skills`, `~/.codex/skills, `~/.agents/skills``, `~/.gemini/config/skills`, `~/.claude/skills`) and checks:
   - YAML frontmatter (`name` and `description` required)
   - Broken relative file links (`scripts/`, `references/`, local Markdown targets)
   - Oversized `SKILL.md` files (`>500` lines warning)
