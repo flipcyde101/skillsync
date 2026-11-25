@@ -302,3 +302,168 @@ test('repository contains zero U+2014 em dashes across all tracked files', () =>
   scan(REPO_ROOT);
   assert.deepEqual(offenders, [], `Found U+2014 em dash in: ${offenders.join(', ')}`);
 });
+
+// ---- staged sync regression tests (local synthetic fixtures only) ----
+
+const SKILL_V1 = '---\nname: demo\ndescription: V1\n---\nVersion 1\n';
+const SKILL_V2 = '---\nname: demo\ndescription: V2\n---\nVersion 2\n';
+
+function syncFixture(t) {
+  const src = makeTempDir('skillsync-fix-src-');
+  const dst = makeTempDir('skillsync-fix-dst-');
+  t.after(() => {
+    fs.rmSync(src, { recursive: true, force: true });
+    fs.rmSync(dst, { recursive: true, force: true });
+  });
+  const newSkill = writeSkill(src, 'demo', SKILL_V2, { 'scripts/tool.js': 'export const v = 2;\n' });
+  const oldSkill = writeSkill(dst, 'demo', SKILL_V1, { 'notes.txt': 'old only\n' });
+  const older = new Date(Date.now() - 20_000);
+  fs.utimesSync(path.join(oldSkill, 'SKILL.md'), older, older);
+  fs.utimesSync(path.join(oldSkill, 'notes.txt'), older, older);
+  fs.utimesSync(path.join(newSkill, 'SKILL.md'), new Date(), new Date());
+  return { src, dst, oldSkill, newSkill };
+}
+const leftovers = (dir) => fs.readdirSync(dir).filter((n) => n.startsWith('.skillsync-'));
+const read = (...p) => fs.readFileSync(path.join(...p), 'utf8');
+
+test('staged sync replaces an outdated skill and leaves no temp directories', (t) => {
+  const { src, dst, oldSkill } = syncFixture(t);
+  const report = syncDirectories(src, dst, { apply: true });
+  assert.equal(report.summary.updated, 1);
+  assert.equal(report.summary.failed, 0);
+  assert.match(read(oldSkill, 'SKILL.md'), /Version 2/);
+  assert.equal(fs.existsSync(path.join(oldSkill, 'notes.txt')), false);
+  assert.equal(read(oldSkill, 'scripts', 'tool.js'), 'export const v = 2;\n');
+  assert.deepEqual(leftovers(dst), []);
+  assert.equal(diffDirectories(src, dst).summary.identical, 1);
+});
+
+test('a failed copy preserves the old skill, cleans its stage and still syncs other skills', (t) => {
+  const { src, dst, oldSkill } = syncFixture(t);
+  writeSkill(src, 'other', '---\nname: other\ndescription: O\n---\nOther\n');
+  const hooks = { afterStage: ({ toDir }) => { if (path.basename(toDir) === 'demo') throw new Error('disk full (simulated)'); } };
+  assert.throws(
+    () => syncDirectories(src, dst, { apply: true, hooks }),
+    (err) => {
+      assert.equal(err.name, 'SkillSyncError');
+      assert.match(err.message, /originals preserved/);
+      assert.equal(err.report.summary.failed, 1);
+      assert.equal(err.report.summary.created, 1);
+      return true;
+    },
+  );
+  assert.match(read(oldSkill, 'SKILL.md'), /Version 1/);
+  assert.equal(read(oldSkill, 'notes.txt'), 'old only\n');
+  assert.deepEqual(leftovers(dst), []);
+  assert.match(read(dst, 'other', 'SKILL.md'), /Other/);
+  const manifest = JSON.parse(read(dst, '.skillsync.json'));
+  assert.equal(manifest.skills.demo, undefined);
+  assert.ok(manifest.skills.other);
+});
+
+test('a destination edited after the diff is not clobbered', (t) => {
+  const { src, dst, oldSkill } = syncFixture(t);
+  const hooks = { beforeSwap: () => fs.writeFileSync(path.join(oldSkill, 'notes.txt'), 'concurrent edit\n') };
+  assert.throws(() => syncDirectories(src, dst, { apply: true, hooks }), /destination_changed/);
+  assert.equal(read(oldSkill, 'notes.txt'), 'concurrent edit\n');
+  assert.match(read(oldSkill, 'SKILL.md'), /Version 1/);
+  assert.deepEqual(leftovers(dst), []);
+});
+
+test('a destination edited while the copy is being staged is detected as stale', (t) => {
+  const { src, dst, oldSkill } = syncFixture(t);
+  const hooks = { afterStage: () => fs.writeFileSync(path.join(oldSkill, 'late.txt'), 'late\n') };
+  assert.throws(() => syncDirectories(src, dst, { apply: true, hooks }), /destination_changed/);
+  assert.equal(read(oldSkill, 'late.txt'), 'late\n');
+  assert.deepEqual(leftovers(dst), []);
+});
+
+test('an edit that lands while the old copy is moved aside is restored, not lost', (t) => {
+  const { src, dst, oldSkill } = syncFixture(t);
+  const hooks = { afterMoveAside: ({ backup }) => fs.writeFileSync(path.join(backup, 'notes.txt'), 'edit in window\n') };
+  assert.throws(() => syncDirectories(src, dst, { apply: true, hooks }), /destination_changed/);
+  assert.equal(read(oldSkill, 'notes.txt'), 'edit in window\n');
+  assert.match(read(oldSkill, 'SKILL.md'), /Version 1/);
+  assert.deepEqual(leftovers(dst), []);
+});
+
+test('a replacement that fails verification is rolled back and the bad copy is kept', (t) => {
+  const { src, dst, oldSkill } = syncFixture(t);
+  const hooks = { afterSwap: ({ toDir }) => fs.writeFileSync(path.join(toDir, 'extra.txt'), 'corrupt\n') };
+  let message = '';
+  try {
+    syncDirectories(src, dst, { apply: true, hooks });
+  } catch (err) {
+    message = err.message;
+    assert.equal(err.failures[0].code, 'verification_failed');
+    assert.ok(fs.existsSync(err.failures[0].recoveryPath));
+    assert.equal(read(err.failures[0].recoveryPath, 'extra.txt'), 'corrupt\n');
+  }
+  assert.match(message, /recovery:/);
+  assert.match(read(oldSkill, 'SKILL.md'), /Version 1/);
+  assert.equal(read(oldSkill, 'notes.txt'), 'old only\n');
+  assert.equal(leftovers(dst).length, 1);
+});
+
+test('an old copy edited after the swap is kept as recovery data instead of being removed', (t) => {
+  const { src, dst, oldSkill } = syncFixture(t);
+  const hooks = { afterSwap: ({ backup }) => fs.writeFileSync(path.join(backup, 'notes.txt'), 'edited late\n') };
+  const report = syncDirectories(src, dst, { apply: true, hooks });
+  const action = report.actions.find((a) => a.key === 'demo');
+  assert.ok(action.recoveryPath);
+  assert.match(action.warning, /kept as recovery data/);
+  assert.equal(read(action.recoveryPath, 'notes.txt'), 'edited late\n');
+  assert.match(read(oldSkill, 'SKILL.md'), /Version 2/);
+});
+
+test('linked sources and linked target roots are rejected without touching the destination', (t) => {
+  const { src, dst, oldSkill } = syncFixture(t);
+  const outside = makeTempDir('skillsync-fix-outside-');
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(outside, 'secret.txt'), 's');
+  try {
+    fs.symlinkSync(outside, path.join(src, 'demo', 'linked'), 'junction');
+  } catch {
+    t.diagnostic('link creation unavailable');
+    return;
+  }
+  assert.throws(() => syncDirectories(src, dst, { apply: true }), /linked_source/);
+  assert.match(read(oldSkill, 'SKILL.md'), /Version 1/);
+  assert.deepEqual(leftovers(dst), []);
+  assert.ok(fs.existsSync(path.join(outside, 'secret.txt')), 'link target untouched');
+
+  const linkedRoot = path.join(makeTempDir('skillsync-fix-root-'), 'to');
+  t.after(() => fs.rmSync(path.dirname(linkedRoot), { recursive: true, force: true }));
+  fs.symlinkSync(outside, linkedRoot, 'junction');
+  assert.throws(() => syncDirectories(src, linkedRoot, { apply: true }), /Linked sync root rejected/);
+  assert.deepEqual(fs.readdirSync(outside), ['secret.txt']);
+});
+
+test('--force overwrite of a diverged skill also goes through the staged swap', (t) => {
+  const { src, dst, oldSkill } = syncFixture(t);
+  fs.writeFileSync(path.join(oldSkill, 'SKILL.md'), `${SKILL_V1}local change\n`);
+  const future = new Date(Date.now() + 60_000);
+  fs.utimesSync(path.join(oldSkill, 'SKILL.md'), future, future);
+  const skipped = syncDirectories(src, dst, { apply: true });
+  assert.equal(skipped.summary.skippedDiverged, 1);
+  assert.match(read(oldSkill, 'SKILL.md'), /local change/);
+  const forced = syncDirectories(src, dst, { apply: true, force: true });
+  assert.equal(forced.summary.overwritten, 1);
+  assert.match(read(oldSkill, 'SKILL.md'), /Version 2/);
+  assert.deepEqual(leftovers(dst), []);
+});
+
+test('audit does not flag placeholder prose as a broken link but still flags real targets', (t) => {
+  const root = makeTempDir('skillsync-fix-audit-');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  writeSkill(root, 'prose', [
+    '---', 'name: prose', 'description: P', '---',
+    'Say "I added the row to [Team roster](its link)." after an edit.',
+    'See [real](references/real.md "Title") and [gone](missing.md "Title") and [gone2](missing2.md).',
+    'Also [bad](two words here).',
+    '',
+  ].join('\n'), { 'references/real.md': 'ok\n' });
+  const report = auditDirectories([root]);
+  const targets = report.skills[0].issues.filter((i) => i.code === 'BROKEN_RELATIVE_LINK').map((i) => i.target).sort();
+  assert.deepEqual(targets, ['missing.md', 'missing2.md']);
+});

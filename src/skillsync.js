@@ -206,6 +206,10 @@ function normalizeRelativeTarget(rawTarget) {
   } else {
     const spaceIdx = target.search(/\s/);
     if (spaceIdx !== -1) {
+      // A Markdown destination may only be followed by a title: "t", 't' or (t). Anything else,
+      // such as the placeholder prose "[Team roster](its link)", is not a link to resolve.
+      const rest = target.slice(spaceIdx).trim();
+      if (!/^(?:"[^"]*"|'[^']*'|\([^)]*\))$/.test(rest)) return null;
       target = target.slice(0, spaceIdx).trim();
     }
   }
@@ -695,116 +699,261 @@ export function diffDirectories(fromDirInput, toDirInput, options = {}) {
   };
 }
 
+export class SkillSyncError extends Error {
+  constructor(message, details = {}) {
+    super(message);
+    this.name = 'SkillSyncError';
+    Object.assign(this, details);
+  }
+}
+
+function isLink(p) {
+  try {
+    return fs.lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+// Reject the root, the target and every existing component between them when it is a link
+// (symlink or Windows junction), so a staged swap never follows a link out of the target root.
+function assertNoLinkedPath(root, target) {
+  const rel = path.relative(root, target);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new SkillSyncError(`Target ${target} is outside the sync root ${root}`, { code: 'path_outside_root' });
+  }
+  let current = root;
+  const parts = rel ? rel.split(path.sep) : [];
+  if (isLink(current)) throw new SkillSyncError(`Linked sync root rejected: ${current}`, { code: 'linked_path' });
+  for (const part of parts) {
+    current = path.join(current, part);
+    if (isLink(current)) throw new SkillSyncError(`Linked path rejected: ${current}`, { code: 'linked_path' });
+  }
+}
+
+function assertPlainTree(dir) {
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isSymbolicLink() || (!entry.isDirectory() && !entry.isFile())) {
+      throw new SkillSyncError(`Source contains a link or special file, refusing to copy: ${full}`, { code: 'linked_source' });
+    }
+    if (entry.isDirectory()) assertPlainTree(full);
+  }
+}
+
+let tempCounter = 0;
+function taskTempName(toDir, kind) {
+  tempCounter += 1;
+  const tag = `${process.pid}-${Date.now().toString(36)}-${tempCounter}`;
+  return path.join(path.dirname(toDir), `.skillsync-${kind}-${path.basename(toDir)}-${tag}`);
+}
+
+// Only ever removes a path this call created: a dot-prefixed skillsync sibling of the target.
+function removeTaskOwned(tempPath, toDir) {
+  const base = path.basename(tempPath);
+  if (path.dirname(tempPath) !== path.dirname(toDir) || !base.startsWith('.skillsync-') || isLink(tempPath)) return;
+  fs.rmSync(tempPath, { recursive: true, force: true });
+}
+
+/**
+ * Replace (or create) one skill directory without ever deleting the original first.
+ * 1. Stage a copy beside the target (same volume) and verify it against the source hash.
+ * 2. Confirm the destination still matches the diffed hash (no concurrent edit).
+ * 3. Rename the destination aside, rename the stage into place, verify, then drop the old copy.
+ * Any failure restores the original; recovery data is kept and its path reported.
+ */
+function replaceSkillDir(item, syncRoot, hooks = {}) {
+  const { fromDir, toDir } = item;
+  const exists = fs.existsSync(toDir);
+  assertNoLinkedPath(syncRoot, toDir);
+  assertNoLinkedPath(syncRoot, path.dirname(toDir));
+  if (isLink(fromDir)) throw new SkillSyncError(`Linked source rejected: ${fromDir}`, { code: 'linked_source' });
+  assertPlainTree(fromDir);
+  fs.mkdirSync(path.dirname(toDir), { recursive: true });
+  assertNoLinkedPath(syncRoot, path.dirname(toDir));
+
+  if (exists && computeSkillSnapshot(toDir).hash !== item.toHash) {
+    throw new SkillSyncError(`Destination changed since it was compared, not overwriting: ${toDir}`, { code: 'destination_changed' });
+  }
+  if (!exists && item.toHash) {
+    throw new SkillSyncError(`Destination disappeared since it was compared: ${toDir}`, { code: 'destination_changed' });
+  }
+
+  const stage = taskTempName(toDir, 'stage');
+  try {
+    fs.mkdirSync(stage);
+    fs.cpSync(fromDir, stage, { recursive: true, errorOnExist: true, force: false });
+    hooks.afterStage?.({ stage, toDir });
+    if (computeSkillSnapshot(fromDir).hash !== item.fromHash) {
+      throw new SkillSyncError(`Source changed during sync: ${fromDir}`, { code: 'source_changed' });
+    }
+  } catch (err) {
+    removeTaskOwned(stage, toDir);
+    throw err;
+  }
+  if (computeSkillSnapshot(stage).hash !== item.fromHash) {
+    throw new SkillSyncError(`Staged copy failed verification; kept for inspection: ${stage}`, {
+      code: 'stage_verification_failed',
+      recoveryPath: stage,
+    });
+  }
+
+  hooks.beforeSwap?.({ stage, toDir });
+
+  if (!exists) {
+    if (fs.existsSync(toDir)) {
+      removeTaskOwned(stage, toDir);
+      throw new SkillSyncError(`Destination appeared during sync, not overwriting: ${toDir}`, { code: 'destination_changed' });
+    }
+    try {
+      fs.renameSync(stage, toDir);
+    } catch (err) {
+      removeTaskOwned(stage, toDir);
+      throw new SkillSyncError(`Could not place new skill ${toDir}: ${err.message}`, { code: 'rename_failed' });
+    }
+    if (computeSkillSnapshot(toDir).hash !== item.fromHash) {
+      throw new SkillSyncError(`Created skill failed verification at ${toDir}`, { code: 'verification_failed', recoveryPath: toDir });
+    }
+    return { recoveryPath: null };
+  }
+
+  const backup = taskTempName(toDir, 'old');
+  try {
+    fs.renameSync(toDir, backup);
+  } catch (err) {
+    removeTaskOwned(stage, toDir);
+    throw new SkillSyncError(`Could not move ${toDir} aside, original untouched: ${err.message}`, { code: 'rename_failed' });
+  }
+  const restoreOriginal = (reason, extra = {}) => {
+    try {
+      fs.renameSync(backup, toDir);
+    } catch (restoreErr) {
+      throw new SkillSyncError(`${reason}. RESTORE FAILED, original kept at ${backup}: ${restoreErr.message}`, {
+        code: 'restore_failed',
+        recoveryPath: backup,
+      });
+    }
+    return extra;
+  };
+
+  hooks.afterMoveAside?.({ backup, toDir });
+  if (computeSkillSnapshot(backup).hash !== item.toHash) {
+    restoreOriginal('Destination was edited while being replaced');
+    removeTaskOwned(stage, toDir);
+    throw new SkillSyncError(`Destination changed during replacement, original restored: ${toDir}`, { code: 'destination_changed' });
+  }
+
+  try {
+    fs.renameSync(stage, toDir);
+  } catch (err) {
+    restoreOriginal(`Replacement failed: ${err.message}`);
+    removeTaskOwned(stage, toDir);
+    throw new SkillSyncError(`Replacement failed, original restored: ${err.message}`, { code: 'rename_failed' });
+  }
+
+  hooks.afterSwap?.({ toDir, backup });
+  if (computeSkillSnapshot(toDir).hash !== item.fromHash) {
+    const failed = taskTempName(toDir, 'failed');
+    fs.renameSync(toDir, failed);
+    restoreOriginal('Replacement failed verification');
+    throw new SkillSyncError(`Replacement failed verification, original restored; bad copy kept at ${failed}`, {
+      code: 'verification_failed',
+      recoveryPath: failed,
+    });
+  }
+
+  if (computeSkillSnapshot(backup).hash !== item.toHash) {
+    return { recoveryPath: backup, warning: 'Old copy changed after comparison; it is kept as recovery data' };
+  }
+  removeTaskOwned(backup, toDir);
+  return { recoveryPath: null };
+}
+
+function writeManifestAtomic(toDir, manifest) {
+  const manifestPath = path.join(toDir, MANIFEST_FILE);
+  const tmp = `${manifestPath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  fs.renameSync(tmp, manifestPath);
+}
+
 export function syncDirectories(fromDirInput, toDirInput, options = {}) {
   const apply = Boolean(options.apply);
   const force = Boolean(options.force);
   const diff = diffDirectories(fromDirInput, toDirInput, options);
 
   const actions = [];
+  const failures = [];
   let created = 0;
   let updated = 0;
   let overwritten = 0;
   let skippedDiverged = 0;
   let unchanged = 0;
 
+  if (apply && fs.existsSync(diff.to)) {
+    if (isLink(diff.to)) throw new SkillSyncError(`Linked sync root rejected: ${diff.to}`, { code: 'linked_path' });
+  }
   const manifest = fs.existsSync(diff.to) ? readManifest(diff.to) : { skills: {} };
 
   if (apply) {
     fs.mkdirSync(diff.to, { recursive: true });
+    assertNoLinkedPath(diff.to, diff.to);
   }
+
+  const record = (item) => {
+    manifest.skills[item.key] = { hash: item.fromHash, syncedAt: new Date().toISOString() };
+  };
 
   for (const item of diff.skills) {
     if (item.status === 'identical') {
       unchanged += 1;
-      if (apply) {
-        manifest.skills[item.key] = {
-          hash: item.fromHash,
-          syncedAt: new Date().toISOString(),
-        };
-      }
-      actions.push({
-        key: item.key,
-        status: item.status,
-        action: 'noop',
-        applied: false,
-      });
+      if (apply) record(item);
+      actions.push({ key: item.key, status: item.status, action: 'noop', applied: false });
       continue;
     }
 
-    if (item.status === 'missing') {
-      created += 1;
-      if (apply) {
-        fs.mkdirSync(path.dirname(item.toDir), { recursive: true });
-        fs.cpSync(item.fromDir, item.toDir, { recursive: true });
-        manifest.skills[item.key] = {
-          hash: item.fromHash,
-          syncedAt: new Date().toISOString(),
-        };
-      }
-      actions.push({
-        key: item.key,
-        status: item.status,
-        action: 'create',
-        applied: apply,
-      });
+    let action = null;
+    if (item.status === 'missing') action = 'create';
+    else if (item.status === 'outdated') action = 'update';
+    else if (item.status === 'diverged' && force && item.fromDir) action = 'overwrite';
+
+    if (!action) {
+      skippedDiverged += 1;
+      actions.push({ key: item.key, status: item.status, action: 'skip-diverged', applied: false });
       continue;
     }
 
-    if (item.status === 'outdated') {
-      updated += 1;
-      if (apply) {
-        fs.rmSync(item.toDir, { recursive: true, force: true });
-        fs.mkdirSync(path.dirname(item.toDir), { recursive: true });
-        fs.cpSync(item.fromDir, item.toDir, { recursive: true });
-        manifest.skills[item.key] = {
-          hash: item.fromHash,
-          syncedAt: new Date().toISOString(),
-        };
-      }
-      actions.push({
-        key: item.key,
-        status: item.status,
-        action: 'update',
-        applied: apply,
-      });
-      continue;
-    }
-
-    if (item.status === 'diverged') {
-      if (force && item.fromDir) {
-        overwritten += 1;
-        if (apply) {
-          fs.rmSync(item.toDir, { recursive: true, force: true });
-          fs.mkdirSync(path.dirname(item.toDir), { recursive: true });
-          fs.cpSync(item.fromDir, item.toDir, { recursive: true });
-          manifest.skills[item.key] = {
-            hash: item.fromHash,
-            syncedAt: new Date().toISOString(),
-          };
+    if (apply) {
+      try {
+        const result = replaceSkillDir(item, diff.to, options.hooks);
+        record(item);
+        const entry = { key: item.key, status: item.status, action, applied: true };
+        if (result.recoveryPath) {
+          entry.recoveryPath = result.recoveryPath;
+          entry.warning = result.warning;
         }
+        actions.push(entry);
+      } catch (err) {
+        failures.push({ key: item.key, code: err.code || 'error', message: err.message, recoveryPath: err.recoveryPath || null });
         actions.push({
-          key: item.key,
-          status: item.status,
-          action: 'overwrite',
-          applied: apply,
+          key: item.key, status: item.status, action, applied: false, error: err.message, code: err.code || 'error',
+          recoveryPath: err.recoveryPath || null,
         });
-      } else {
-        skippedDiverged += 1;
-        actions.push({
-          key: item.key,
-          status: item.status,
-          action: 'skip-diverged',
-          applied: false,
-        });
+        continue;
       }
+    } else {
+      actions.push({ key: item.key, status: item.status, action, applied: false });
     }
+    if (action === 'create') created += 1;
+    else if (action === 'update') updated += 1;
+    else overwritten += 1;
   }
 
   if (apply) {
-    writeManifest(diff.to, manifest);
+    writeManifestAtomic(diff.to, manifest);
   }
 
-  return {
+  const report = {
     dryRun: !apply,
     applied: apply,
     from: diff.from,
@@ -815,8 +964,17 @@ export function syncDirectories(fromDirInput, toDirInput, options = {}) {
       overwritten,
       unchanged,
       skippedDiverged,
+      failed: failures.length,
       total: diff.skills.length,
     },
     actions,
   };
+
+  if (failures.length) {
+    const detail = failures
+      .map((f) => `${f.key} (${f.code}): ${f.message}${f.recoveryPath ? ` [recovery: ${f.recoveryPath}]` : ''}`)
+      .join('; ');
+    throw new SkillSyncError(`Sync finished with ${failures.length} failed skill(s), originals preserved: ${detail}`, { report, failures });
+  }
+  return report;
 }

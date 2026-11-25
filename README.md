@@ -12,6 +12,14 @@ Zero-dependency Node 24 ESM CLI to audit, diff, and sync local AI agent skill di
 - **`skillsync diff`**: Compares two skill directories by deterministic SHA-256 folder content hash (`missing`, `outdated`, `identical`, `diverged`).
 - **`skillsync sync`**: Safe dry-run by default. Copies `missing` and `outdated` skills from `--from` to `--to` only when `--apply` is provided.
 
+## Sync safety
+
+- `sync --apply` never deletes a skill before its replacement is ready. Each skill is copied into a hidden `.skillsync-stage-*` sibling directory (same volume), verified by content hash against the source, then swapped in with renames. The previous copy is moved to `.skillsync-old-*` and only removed after the new copy verifies.
+- The destination is re-hashed against the diff just before the swap and again after the old copy is moved aside. If it changed (a concurrent edit), nothing is overwritten and the original is restored.
+- If a copy, rename or verification fails, the original is restored and the command exits with an error listing each failed skill. A copy that failed verification, or an old copy edited after the swap, is kept and its path is printed as recovery data. Other skills in the same run still sync.
+- Linked (symlink or junction) sync roots, target paths and source trees are rejected.
+- Limits: the swap is not atomic against writers that hold files open inside the skill, edits to files the hash ignores (`.git`, `node_modules`, dot-directories) are not detected, and a brief window exists between the final existence check and the rename when creating a new skill.
+
 ## Requirements
 
 - Node.js 24+
