@@ -732,9 +732,37 @@ function assertNoLinkedPath(root, target) {
   }
 }
 
+// Entries the content hash skips are also never copied, so stage and source hash the same and
+// anything excluded in an old destination stays only in the preserved backup.
+function isHashExcluded(entry) {
+  return IGNORED_NAMES.has(entry.name) || (entry.isDirectory() && entry.name.startsWith('.'));
+}
+
+// Every existing ancestor of the sync root (and the root itself) must be a real directory.
+// lstat also reports dangling links, which existsSync would treat as absent.
+function assertNoLinkedAncestors(root) {
+  let current = path.resolve(root);
+  for (;;) {
+    if (isLink(current)) throw new SkillSyncError(`Linked sync root or ancestor rejected: ${current}`, { code: 'linked_path' });
+    const parent = path.dirname(current);
+    if (parent === current) return;
+    current = parent;
+  }
+}
+
+function lexists(p) {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function assertPlainTree(dir) {
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   for (const entry of entries) {
+    if (isHashExcluded(entry)) continue;
     const full = path.join(dir, entry.name);
     if (entry.isSymbolicLink() || (!entry.isDirectory() && !entry.isFile())) {
       throw new SkillSyncError(`Source contains a link or special file, refusing to copy: ${full}`, { code: 'linked_source' });
@@ -776,9 +804,10 @@ function hasUnhashedEntries(dir) {
 
 function replaceSkillDir(item, syncRoot, hooks = {}) {
   const { fromDir, toDir } = item;
-  const exists = fs.existsSync(toDir);
+  assertNoLinkedAncestors(syncRoot);
   assertNoLinkedPath(syncRoot, toDir);
   assertNoLinkedPath(syncRoot, path.dirname(toDir));
+  const exists = lexists(toDir);
   if (isLink(fromDir)) throw new SkillSyncError(`Linked source rejected: ${fromDir}`, { code: 'linked_source' });
   assertPlainTree(fromDir);
   fs.mkdirSync(path.dirname(toDir), { recursive: true });
@@ -794,7 +823,16 @@ function replaceSkillDir(item, syncRoot, hooks = {}) {
   const stage = taskTempName(toDir, 'stage');
   try {
     fs.mkdirSync(stage);
-    fs.cpSync(fromDir, stage, { recursive: true, errorOnExist: true, force: false });
+    fs.cpSync(fromDir, stage, {
+      recursive: true,
+      errorOnExist: true,
+      force: false,
+      filter: (src) => {
+        if (src === fromDir) return true;
+        const isDir = fs.lstatSync(src).isDirectory();
+        return !isHashExcluded({ name: path.basename(src), isDirectory: () => isDir });
+      },
+    });
     hooks.afterStage?.({ stage, toDir });
     if (computeSkillSnapshot(fromDir).hash !== item.fromHash) {
       throw new SkillSyncError(`Source changed during sync: ${fromDir}`, { code: 'source_changed' });
@@ -812,8 +850,17 @@ function replaceSkillDir(item, syncRoot, hooks = {}) {
 
   hooks.beforeSwap?.({ stage, toDir });
 
+  // Links may appear between the first check and the rename; check again right before touching paths.
+  try {
+    assertNoLinkedAncestors(syncRoot);
+    assertNoLinkedPath(syncRoot, toDir);
+  } catch (err) {
+    removeTaskOwned(stage, toDir);
+    throw err;
+  }
+
   if (!exists) {
-    if (fs.existsSync(toDir)) {
+    if (lexists(toDir)) {
       removeTaskOwned(stage, toDir);
       throw new SkillSyncError(`Destination appeared during sync, not overwriting: ${toDir}`, { code: 'destination_changed' });
     }
@@ -823,8 +870,22 @@ function replaceSkillDir(item, syncRoot, hooks = {}) {
       removeTaskOwned(stage, toDir);
       throw new SkillSyncError(`Could not place new skill ${toDir}: ${err.message}`, { code: 'rename_failed' });
     }
+    hooks.afterSwap?.({ toDir, backup: null });
     if (computeSkillSnapshot(toDir).hash !== item.fromHash) {
-      throw new SkillSyncError(`Created skill failed verification at ${toDir}`, { code: 'verification_failed', recoveryPath: toDir });
+      const failed = taskTempName(toDir, 'failed');
+      try {
+        hooks.beforeQuarantine?.({ toDir, failed });
+        fs.renameSync(toDir, failed);
+      } catch (err) {
+        throw new SkillSyncError(
+          `Created skill failed verification and ${toDir} could not be quarantined (${err.message}); it remains discoverable and unverified`,
+          { code: 'verification_failed_locked', recoveryPath: toDir },
+        );
+      }
+      throw new SkillSyncError(`Created skill failed verification; unverified copy quarantined at ${failed}`, {
+        code: 'verification_failed',
+        recoveryPath: failed,
+      });
     }
     return { recoveryPath: null };
   }
@@ -866,7 +927,16 @@ function replaceSkillDir(item, syncRoot, hooks = {}) {
   hooks.afterSwap?.({ toDir, backup });
   if (computeSkillSnapshot(toDir).hash !== item.fromHash) {
     const failed = taskTempName(toDir, 'failed');
-    fs.renameSync(toDir, failed);
+    try {
+      hooks.beforeQuarantine?.({ toDir, failed });
+      fs.renameSync(toDir, failed);
+    } catch (err) {
+      // The bad destination cannot be moved (for example a locked file). The original stays safe at backup.
+      throw new SkillSyncError(
+        `Replacement failed verification and ${toDir} could not be quarantined (${err.message}). The original is preserved at ${backup}`,
+        { code: 'verification_failed_locked', recoveryPath: backup },
+      );
+    }
     restoreOriginal('Replacement failed verification');
     throw new SkillSyncError(`Replacement failed verification, original restored; bad copy kept at ${failed}`, {
       code: 'verification_failed',
@@ -908,9 +978,7 @@ export function syncDirectories(fromDirInput, toDirInput, options = {}) {
   let skippedDiverged = 0;
   let unchanged = 0;
 
-  if (apply && fs.existsSync(diff.to)) {
-    if (isLink(diff.to)) throw new SkillSyncError(`Linked sync root rejected: ${diff.to}`, { code: 'linked_path' });
-  }
+  if (apply) assertNoLinkedAncestors(diff.to);
   const manifest = fs.existsSync(diff.to) ? readManifest(diff.to) : { skills: {} };
 
   if (apply) {

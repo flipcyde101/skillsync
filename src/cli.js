@@ -81,12 +81,18 @@ function formatSyncReport(report) {
   for (const item of report.actions) {
     if (item.action === 'noop') continue;
     const prefix = report.dryRun ? `would ${item.action}` : item.action;
-    lines.push(`  - ${prefix}: ${item.key} (${item.status})`);
+    if (item.error) {
+      lines.push(`  - FAILED ${item.action}: ${item.key} (${item.status}): ${item.error}`);
+    } else {
+      lines.push(`  - ${prefix}: ${item.key} (${item.status})`);
+    }
+    if (item.warning) lines.push(`      warning: ${item.warning}`);
+    if (item.recoveryPath) lines.push(`      recovery: ${item.recoveryPath}`);
   }
 
   const s = report.summary;
   lines.push(
-    `Summary: ${s.created} create, ${s.updated} update, ${s.overwritten} overwrite, ${s.unchanged} unchanged, ${s.skippedDiverged} skipped-diverged.`,
+    `Summary: ${s.created} create, ${s.updated} update, ${s.overwritten} overwrite, ${s.unchanged} unchanged, ${s.skippedDiverged} skipped-diverged${s.failed ? `, ${s.failed} failed` : ''}.`,
   );
   return lines.join('\n');
 }
@@ -183,8 +189,12 @@ export async function runCli(argv, io = {}) {
     return 1;
   } catch (err) {
     if (values.json) {
-      stdout(JSON.stringify({ ok: false, error: err.message }, null, 2));
+      const payload = { ok: false, error: err.message };
+      if (err.report) payload.report = err.report;
+      if (err.failures) payload.failures = err.failures;
+      stdout(JSON.stringify(payload, null, 2));
     } else {
+      if (err.report) stdout(formatSyncReport(err.report));
       stderr(`Error: ${err.message}`);
     }
     return 1;

@@ -435,7 +435,7 @@ test('linked sources and linked target roots are rejected without touching the d
   const linkedRoot = path.join(makeTempDir('skillsync-fix-root-'), 'to');
   t.after(() => fs.rmSync(path.dirname(linkedRoot), { recursive: true, force: true }));
   fs.symlinkSync(outside, linkedRoot, 'junction');
-  assert.throws(() => syncDirectories(src, linkedRoot, { apply: true }), /Linked sync root rejected/);
+  assert.throws(() => syncDirectories(src, linkedRoot, { apply: true }), /Linked sync root or ancestor rejected/);
   assert.deepEqual(fs.readdirSync(outside), ['secret.txt']);
 });
 
@@ -489,4 +489,170 @@ test('replacing a skill keeps old entries that were excluded from the comparison
   assert.ok(action.recoveryPath);
   assert.equal(fs.readFileSync(path.join(action.recoveryPath, '.git', 'marker'), 'utf8'), 'owned excluded data');
   assert.match(fs.readFileSync(path.join(to, 'test-skill', 'SKILL.md'), 'utf8'), /Updated skill/);
+});
+
+// ---- final repair tests ----
+
+function tryLink(target, linkPath) {
+  try {
+    fs.symlinkSync(target, linkPath, 'junction');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function runSyncCli(args) {
+  const out = [];
+  const err = [];
+  const code = await runCli(['sync', ...args], { stdout: (m) => out.push(m), stderr: (m) => err.push(m) });
+  return { code, out: out.join('\n'), err: err.join('\n') };
+}
+
+test('CLI text output shows the recovery path and warning for kept old data', async (t) => {
+  const { src, dst, oldSkill } = syncFixture(t);
+  fs.mkdirSync(path.join(oldSkill, '.git'));
+  fs.writeFileSync(path.join(oldSkill, '.git', 'marker'), 'owned\n');
+  const { code, out } = await runSyncCli(['--from', src, '--to', dst, '--apply']);
+  assert.equal(code, 0);
+  assert.match(out, /warning: .*kept as recovery data/);
+  const recovery = /recovery: (.+)/.exec(out)[1].trim();
+  assert.equal(read(recovery, '.git', 'marker'), 'owned\n');
+});
+
+test('CLI failure keeps the report and failures in --json and shows FAILED lines in text', async (t) => {
+  const { src, dst, oldSkill } = syncFixture(t);
+  const outside = makeTempDir('skillsync-fix-linked-');
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  if (!tryLink(outside, path.join(src, 'demo', 'linked'))) {
+    t.diagnostic('link creation unavailable');
+    return;
+  }
+  const json = await runSyncCli(['--from', src, '--to', dst, '--apply', '--json']);
+  assert.equal(json.code, 1);
+  const payload = JSON.parse(json.out);
+  assert.equal(payload.ok, false);
+  assert.equal(payload.report.summary.failed, 1);
+  assert.equal(payload.failures[0].key, 'demo');
+  assert.equal(payload.failures[0].code, 'linked_source');
+  const text = await runSyncCli(['--from', src, '--to', dst, '--apply']);
+  assert.equal(text.code, 1);
+  assert.match(text.out, /FAILED update: demo/);
+  assert.match(text.err, /originals preserved/);
+  assert.match(read(oldSkill, 'SKILL.md'), /Version 1/);
+});
+
+test('failed verification after a swap quarantines the bad copy and restores the original', (t) => {
+  const { src, dst, oldSkill } = syncFixture(t);
+  const hooks = { afterSwap: ({ toDir }) => fs.writeFileSync(path.join(toDir, 'extra.txt'), 'corrupt\n') };
+  assert.throws(() => syncDirectories(src, dst, { apply: true, hooks }), (err) => {
+    assert.equal(err.failures[0].code, 'verification_failed');
+    assert.equal(path.basename(err.failures[0].recoveryPath).startsWith('.skillsync-failed-'), true);
+    return true;
+  });
+  assert.match(read(oldSkill, 'SKILL.md'), /Version 1/);
+});
+
+test('when the bad copy cannot be quarantined the original backup path is reported', (t) => {
+  const { src, dst, oldSkill } = syncFixture(t);
+  const hooks = {
+    afterSwap: ({ toDir }) => fs.writeFileSync(path.join(toDir, 'extra.txt'), 'corrupt\n'),
+    beforeQuarantine: () => { throw new Error('file is locked (simulated)'); },
+  };
+  assert.throws(() => syncDirectories(src, dst, { apply: true, hooks }), (err) => {
+    assert.equal(err.failures[0].code, 'verification_failed_locked');
+    const backup = err.failures[0].recoveryPath;
+    assert.equal(path.basename(backup).startsWith('.skillsync-old-'), true);
+    assert.match(read(backup, 'SKILL.md'), /Version 1/);
+    assert.equal(read(backup, 'notes.txt'), 'old only\n');
+    assert.match(err.message, /original is preserved at/);
+    return true;
+  });
+  assert.equal(read(oldSkill, 'extra.txt'), 'corrupt\n');
+});
+
+test('a newly created skill that fails verification is quarantined, not left discoverable', (t) => {
+  const src = makeTempDir('skillsync-fix-src-');
+  const dst = makeTempDir('skillsync-fix-dst-');
+  t.after(() => {
+    fs.rmSync(src, { recursive: true, force: true });
+    fs.rmSync(dst, { recursive: true, force: true });
+  });
+  writeSkill(src, 'fresh', SKILL_V2);
+  const hooks = { afterSwap: ({ toDir }) => fs.writeFileSync(path.join(toDir, 'extra.txt'), 'corrupt\n') };
+  assert.throws(() => syncDirectories(src, dst, { apply: true, hooks }), (err) => {
+    assert.equal(err.failures[0].code, 'verification_failed');
+    assert.equal(read(err.failures[0].recoveryPath, 'extra.txt'), 'corrupt\n');
+    return true;
+  });
+  assert.equal(fs.existsSync(path.join(dst, 'fresh')), false);
+  assert.equal(diffDirectories(src, dst).summary.missing, 1);
+
+  const locked = { ...hooks, beforeQuarantine: () => { throw new Error('locked (simulated)'); } };
+  assert.throws(() => syncDirectories(src, dst, { apply: true, hooks: locked }), (err) => {
+    assert.equal(err.failures[0].code, 'verification_failed_locked');
+    assert.equal(err.failures[0].recoveryPath, path.join(dst, 'fresh'));
+    assert.match(err.message, /remains discoverable and unverified/);
+    return true;
+  });
+});
+
+test('the copy skips exactly what the hash skips and old excluded data stays in recovery', (t) => {
+  const { src, dst, oldSkill } = syncFixture(t);
+  const newSkill = path.join(src, 'demo');
+  for (const rel of ['.git/x', 'node_modules/y/z.js', '__pycache__/p.pyc', '.hidden/f', 'sub/.nested/g', '.DS_Store', '.skillsync.json']) {
+    fs.mkdirSync(path.dirname(path.join(newSkill, rel)), { recursive: true });
+    fs.writeFileSync(path.join(newSkill, rel), 'excluded\n');
+  }
+  fs.writeFileSync(path.join(newSkill, '.visible-file'), 'hidden files are hashed\n');
+  fs.mkdirSync(path.join(oldSkill, '.hidden'));
+  fs.writeFileSync(path.join(oldSkill, '.hidden', 'keep'), 'old hidden data\n');
+  const report = syncDirectories(src, dst, { apply: true });
+  for (const rel of ['.git', 'node_modules', '__pycache__', '.hidden', 'sub/.nested', '.DS_Store']) {
+    assert.equal(fs.existsSync(path.join(oldSkill, ...rel.split('/'))), false, rel);
+  }
+  assert.equal(read(oldSkill, '.visible-file'), 'hidden files are hashed\n');
+  assert.equal(diffDirectories(src, dst).summary.identical, 1);
+  const action = report.actions.find((a) => a.key === 'demo');
+  assert.equal(read(action.recoveryPath, '.hidden', 'keep'), 'old hidden data\n');
+});
+
+test('a link inside an excluded directory of the source does not block the copy', (t) => {
+  const { src, dst, oldSkill } = syncFixture(t);
+  const outside = makeTempDir('skillsync-fix-nm-');
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(src, 'demo', 'node_modules'));
+  if (!tryLink(outside, path.join(src, 'demo', 'node_modules', 'lnk'))) {
+    t.diagnostic('link creation unavailable');
+    return;
+  }
+  syncDirectories(src, dst, { apply: true });
+  assert.match(read(oldSkill, 'SKILL.md'), /Version 2/);
+  assert.equal(fs.existsSync(path.join(oldSkill, 'node_modules')), false);
+  assert.ok(fs.existsSync(outside));
+});
+
+test('dangling target links and linked ancestors are rejected before any mkdir or rename', (t) => {
+  const { src, dst } = syncFixture(t);
+  writeSkill(src, 'group/inner', SKILL_V2);
+  const missing = path.join(os.tmpdir(), `skillsync-no-such-${process.pid}`);
+  const dangling = path.join(dst, 'group');
+  if (!tryLink(missing, dangling)) {
+    t.diagnostic('link creation unavailable');
+    return;
+  }
+  assert.throws(() => syncDirectories(src, dst, { apply: true }), /linked_path|Linked path rejected/);
+  assert.equal(fs.existsSync(missing), false, 'a dangling link target is never created');
+  assert.equal(fs.lstatSync(dangling).isSymbolicLink(), true);
+  assert.deepEqual(leftovers(dst), []);
+  fs.rmdirSync(dangling);
+
+  const real = makeTempDir('skillsync-fix-real-');
+  t.after(() => fs.rmSync(real, { recursive: true, force: true }));
+  const linkParent = path.join(makeTempDir('skillsync-fix-lp-'), 'viaLink');
+  t.after(() => fs.rmSync(path.dirname(linkParent), { recursive: true, force: true }));
+  assert.ok(tryLink(real, linkParent));
+  assert.throws(() => syncDirectories(src, path.join(linkParent, 'to'), { apply: true }), /Linked sync root or ancestor rejected/);
+  assert.deepEqual(fs.readdirSync(real), [], 'nothing was created behind the link');
+  fs.rmdirSync(linkParent);
 });
