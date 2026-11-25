@@ -764,6 +764,16 @@ function removeTaskOwned(tempPath, toDir) {
  * 3. Rename the destination aside, rename the stage into place, verify, then drop the old copy.
  * Any failure restores the original; recovery data is kept and its path reported.
  */
+function hasUnhashedEntries(dir) {
+  return fs.readdirSync(dir, { withFileTypes: true }).some(entry => {
+    if (IGNORED_NAMES.has(entry.name)) return true;
+    if (entry.isDirectory()) {
+      return entry.name.startsWith('.') || hasUnhashedEntries(path.join(dir, entry.name));
+    }
+    return !entry.isFile();
+  });
+}
+
 function replaceSkillDir(item, syncRoot, hooks = {}) {
   const { fromDir, toDir } = item;
   const exists = fs.existsSync(toDir);
@@ -866,6 +876,13 @@ function replaceSkillDir(item, syncRoot, hooks = {}) {
 
   if (computeSkillSnapshot(backup).hash !== item.toHash) {
     return { recoveryPath: backup, warning: 'Old copy changed after comparison; it is kept as recovery data' };
+  }
+  try {
+    if (hasUnhashedEntries(backup)) {
+      return { recoveryPath: backup, warning: 'The old copy contains data outside the comparison; it is kept as recovery data' };
+    }
+  } catch {
+    return { recoveryPath: backup, warning: 'The old copy could not be inventoried; it is kept as recovery data' };
   }
   removeTaskOwned(backup, toDir);
   return { recoveryPath: null };

@@ -475,3 +475,18 @@ test('default roots include active common agent skills', (t) => {
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   assert.ok(getDefaultSkillDirs(home).includes(dir));
 });
+
+test('replacing a skill keeps old entries that were excluded from the comparison', (t) => {
+  const root = makeTempDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const from = path.join(root, 'from');
+  const to = path.join(root, 'to');
+  const skill = value => ['---', 'name: test-skill', 'description: Test skill', '---', value, ''].join('\n');
+  writeSkill(from, 'test-skill', skill('# Updated skill'));
+  writeSkill(to, 'test-skill', skill('# Old skill'), { '.git/marker': 'owned excluded data' });
+  const report = syncDirectories(from, to, { apply: true, force: true });
+  const action = report.actions.find(item => item.key === 'test-skill');
+  assert.ok(action.recoveryPath);
+  assert.equal(fs.readFileSync(path.join(action.recoveryPath, '.git', 'marker'), 'utf8'), 'owned excluded data');
+  assert.match(fs.readFileSync(path.join(to, 'test-skill', 'SKILL.md'), 'utf8'), /Updated skill/);
+});

@@ -4,7 +4,7 @@ Zero-dependency Node 24 ESM CLI to audit, diff, and sync local AI agent skill di
 
 ## Features
 
-- **`skillsync audit`**: Scans skill directories (defaults to existing paths among `D:\Codex\Tools\OwnerRepoSuite\skills`, `~/.codex/skills, `~/.agents/skills``, `~/.gemini/config/skills`, `~/.claude/skills`) and checks:
+- **`skillsync audit`**: Scans skill directories (defaults to existing paths among `D:\Codex\Tools\OwnerRepoSuite\skills`, `~/.codex/skills`, `~/.agents/skills`, `~/.gemini/config/skills`, `~/.claude/skills`) and checks:
   - YAML frontmatter (`name` and `description` required)
   - Broken relative file links (`scripts/`, `references/`, local Markdown targets)
   - Oversized `SKILL.md` files (`>500` lines warning)
@@ -18,7 +18,7 @@ Zero-dependency Node 24 ESM CLI to audit, diff, and sync local AI agent skill di
 - The destination is re-hashed against the diff just before the swap and again after the old copy is moved aside. If it changed (a concurrent edit), nothing is overwritten and the original is restored.
 - If a copy, rename or verification fails, the original is restored and the command exits with an error listing each failed skill. A copy that failed verification, or an old copy edited after the swap, is kept and its path is printed as recovery data. Other skills in the same run still sync.
 - Linked (symlink or junction) sync roots, target paths and source trees are rejected.
-- Limits: the swap is not atomic against writers that hold files open inside the skill, edits to files the hash ignores (`.git`, `node_modules`, dot-directories) are not detected, and a brief window exists between the final existence check and the rename when creating a new skill.
+- Limits: the swap is not atomic against writers that hold files open inside the skill, old copies containing entries excluded from the comparison are retained for recovery, and a brief window exists between the final existence check and the rename when creating a new skill.
 
 ## Requirements
 
