@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { parseArgs } from 'node:util';
+import { formatIdentityResult, verifyReceiptFile } from './identity.js';
 import { auditDirectories, diffDirectories, syncDirectories } from './skillsync.js';
 
 const pkgUrl = new URL('../package.json', import.meta.url);
@@ -12,6 +13,7 @@ Usage:
   skillsync audit [--dirs <dir1,dir2,...>] [--strict] [--json]
   skillsync diff --from <dirA> --to <dirB> [--json]
   skillsync sync --from <dirA> --to <dirB> [--apply] [--force] [--json]
+  skillsync verify-receipt --input <receipt.json> [--json]
   skillsync --help | --version
 
 Commands:
@@ -21,8 +23,13 @@ Commands:
           (missing, outdated, identical, diverged).
   sync    Dry-run by default. Copy new/updated skills from --from to --to
           only when --apply is passed.
+  verify-receipt
+          Read-only evaluation of one identity receipt JSON file (schema
+          skillsync.identity-receipt/1). Does not query a host or install
+          anything. Exit 0 only when host-native discovery is verified.
 
 Options:
+  --input <file>  Identity receipt JSON (max 64 KiB) for verify-receipt
   --dirs <list>   Comma-separated skill root directories for audit
   --from <dir>    Source skill root directory for diff/sync
   --to <dir>      Target skill root directory for diff/sync
@@ -111,6 +118,7 @@ export async function runCli(argv, io = {}) {
         dirs: { type: 'string' },
         from: { type: 'string' },
         to: { type: 'string' },
+        input: { type: 'string' },
         apply: { type: 'boolean', default: false },
         force: { type: 'boolean', default: false },
         strict: { type: 'boolean', default: false },
@@ -183,6 +191,16 @@ export async function runCli(argv, io = {}) {
         stdout(formatSyncReport(report));
       }
       return 0;
+    }
+
+    if (command === 'verify-receipt') {
+      if (!values.input) {
+        stderr('Error: verify-receipt requires --input <receipt.json>.');
+        return 1;
+      }
+      const result = verifyReceiptFile(values.input);
+      stdout(values.json ? JSON.stringify(result, null, 2) : formatIdentityResult(result));
+      return result.ok ? 0 : 1;
     }
 
     stderr(`Error: Unknown command "${command}". Run "skillsync --help" for usage.`);

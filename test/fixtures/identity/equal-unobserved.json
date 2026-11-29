@@ -1,0 +1,31 @@
+{
+  "schema": "skillsync.identity-receipt/1",
+  "receiptId": "rcpt-equal-0002",
+  "skill": { "id": "skill-alpha", "entrypoint": "SKILL.md" },
+  "host": { "id": "host-a" },
+  "source": {
+    "reviewRef": "review-0001",
+    "algorithm": "sha256",
+    "folderHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "entrypointHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "installed": {
+    "hostId": "host-a",
+    "resolvedPathId": "path-1",
+    "algorithm": "sha256",
+    "folderHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "entrypointHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "evidence": [
+    {
+      "kind": "explicit-file-read",
+      "status": "observed",
+      "hostId": "host-a",
+      "skillId": "skill-alpha",
+      "identifiesSkill": true,
+      "resolvedPathId": "path-1",
+      "algorithm": "sha256",
+      "folderHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ]
+}

@@ -23,6 +23,12 @@ Zero-dependency Node 24 ESM CLI to audit, diff, and sync local AI agent skill di
 - `sync` text output lists `recovery:` and `warning:` lines and `FAILED` actions. With `--json` a failed run still prints `ok: false`, `error`, `report` and `failures`.
 - Limits: the swap is not atomic against writers that hold files open inside the skill, old copies containing entries excluded from the comparison are retained for recovery, and a brief window exists between the final existence check and the rename when creating a new skill.
 
+## Identity receipts
+
+`skillsync verify-receipt --input FILE --json` evaluates one bounded JSON identity receipt
+(read-only; no live host query, no installs). Schema and result shape:
+[docs/identity-receipt.md](docs/identity-receipt.md).
+
 ## Requirements
 
 - Node.js 24+
